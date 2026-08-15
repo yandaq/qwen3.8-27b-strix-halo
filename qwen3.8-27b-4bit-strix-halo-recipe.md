@@ -12,11 +12,12 @@ trade.
 ## Ingredients
 
 **Model** — `lmstudio-community/Qwen3.8-27B-GGUF`, file
-`Qwen3.8-27B-Q4_K_M.gguf` (16.80 GB).
+`Qwen3.8-27B-Q4_K_M.gguf` (16.80 GB). Note the publisher: Qwen ship no GGUFs of
+this model, so every option here is a third-party conversion.
 
-Take this one specifically. `unsloth/UD-Q4_K_XL` measures 20.5 t/s against this
-file's 24.1 on the same test, purely because it is 1.1 GB bigger — decode here is
-memory-bandwidth-bound, so bytes are speed.
+`unsloth/Qwen3.8-27B-GGUF`'s `UD-Q4_K_XL` (17.92 GB) is an equally good choice —
+it measures 26.26 t/s against this file's 26.47, a 0.8% difference that is inside
+noise. Pick between them on quality, not speed.
 
 **Backend** — llama.cpp built with **Vulkan**, not ROCm.
 

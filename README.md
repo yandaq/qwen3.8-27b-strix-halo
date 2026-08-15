@@ -4,14 +4,20 @@ Tuned llama.cpp configurations for running **Qwen3.8-27B** on an AMD **Ryzen AI
 Max+ 395** ("Strix Halo") box — a GMKtec EVO-X2 with 128 GB of unified memory —
 plus the benchmark harness and the measurements behind them.
 
-| Quant | Size | Throughput | Recipe |
-|---|---:|---:|---|
-| Q4_K_M | 16.80 GB | **26.47 t/s** | [4-bit recipe](qwen3.8-27b-4bit-strix-halo-recipe.md) |
-| UD-Q8_K_XL | 31.45 GB | **15.20 t/s** | [8-bit recipe](qwen3.8-27b-8bit-strix-halo-recipe.md) |
+| Quant | Publisher | Size | Throughput | Recipe |
+|---|---|---:|---:|---|
+| Q4_K_M | lmstudio-community | 16.80 GB | **26.47 t/s** | [4-bit recipe](qwen3.8-27b-4bit-strix-halo-recipe.md) |
+| UD-Q4_K_XL | unsloth | 17.92 GB | **26.26 t/s** | — same speed as above |
+| UD-Q8_K_XL | unsloth | 31.45 GB | **15.20 t/s** | [8-bit recipe](qwen3.8-27b-8bit-strix-halo-recipe.md) |
+| BF16 | unsloth | 54.66 GB | **10.50 t/s** | — |
 
 Mean across prose/code/json prompt families, warm, thinking off, natural
-stopping, 128k context. Full tables and method in
-**[benchmark.md](benchmark.md)**.
+stopping. Full tables and method in **[benchmark.md](benchmark.md)**.
+
+**Qwen publish no GGUFs for this model** — every quant above is a third-party
+conversion, from the `lmstudio-community` or `unsloth` Hugging Face orgs, and
+each row says which. The official `Qwen/Qwen3.8-27B-FP8` release is safetensors,
+which llama.cpp cannot load, so it isn't benchmarked here.
 
 ---
 
@@ -123,8 +129,10 @@ Requires a llama.cpp build with `--models-preset` / `--models-dir`.
 ## Reproducing the numbers
 
 ```bash
-qwen38-bench /path/to/Qwen3.8-27B-Q4_K_M.gguf     "Q4_K_M"     4
-qwen38-bench /path/to/Qwen3.8-27B-UD-Q8_K_XL.gguf "UD-Q8_K_XL" 4
+qwen38-bench /path/to/Qwen3.8-27B-Q4_K_M.gguf     "lmstudio-community Q4_K_M" 4
+qwen38-bench /path/to/Qwen3.8-27B-UD-Q4_K_XL.gguf "unsloth UD-Q4_K_XL"        4
+qwen38-bench /path/to/Qwen3.8-27B-UD-Q8_K_XL.gguf "unsloth UD-Q8_K_XL"        4
+qwen38-bench /path/to/Qwen3.8-27B-BF16-00001-of-00002.gguf "unsloth BF16"     4
 ```
 
 Stop the other servers first — a second resident-and-busy server halves both
