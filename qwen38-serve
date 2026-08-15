@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Serve Qwen3.8-27B on the EVO-X2 with the fastest measured config.
+#
+# Vulkan (not ROCm) + MTP speculative decoding at draft depth 4 and p-min 0.2.
+# Measured Aug 2026: ~22 t/s prose at realistic sampling, vs 12.5 t/s with
+# speculation off.
+#
+# Draft depth 3 and 4 measure the same through the chat template (26.4 vs
+# 26.5 t/s mean). Do NOT raise --spec-draft-n-max to 6+: output collapses
+# into repetition ("1. 1. 1. ...") while reporting a fake ~35 t/s.
+#
+# With thinking off, this config does 26.4 t/s mean (prose 24.1, code 28.7,
+# json 26.3). LM Studio can reach this too; it exposes both draft depth and
+# p-min.
+set -euo pipefail
+
+# The BIOS performance setting doesn't survive a reboot, so force the CPU into
+# the performance profile here. power-profiles-daemon owns the governor and EPP
+# on this box (amd_pstate, active mode), so poking scaling_governor or cpupower
+# directly just gets overridden by the daemon -- go through powerprofilesctl.
+# Needs root: polkit denies org.freedesktop.UPower.PowerProfiles.switch-profile
+# to a non-interactive session, so this prompts for a sudo password. The guard
+# means it only prompts when the profile isn't already performance.
+if [[ "$(powerprofilesctl get)" != "performance" ]]; then
+  echo "qwen38-serve: switching CPU to the performance power profile (sudo)..." >&2
+  sudo powerprofilesctl set performance
+fi
+
+# ---------------------------------------------------------------------------
+# Paths. Every one of these can be overridden from the environment, so the
+# common case for a different machine is setting LMSTUDIO (or BACKEND, if your
+# llama.cpp build lives outside LM Studio) rather than editing this file.
+# ---------------------------------------------------------------------------
+LMSTUDIO="${LMSTUDIO:-$HOME/.lmstudio}"
+BACKEND="${BACKEND:-$LMSTUDIO/extensions/backends/llama.cpp-linux-x86_64-vulkan-avx2-2.28.2}"
+VENDOR="${VENDOR:-$LMSTUDIO/extensions/backends/vendor/linux-llama-vulkan-vendor-v1}"
+
+# Overridable so qwen38-8bit-serve can reuse this script for the Q8 quant on a
+# second port; the default is the Q4 config all the timings above were measured
+# under. LM Studio nests each gguf in a directory of the same name.
+MODEL="${MODEL:-$LMSTUDIO/models/lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf/Qwen3.8-27B-Q4_K_M.gguf}"
+
+# Without this, /v1/models reports the full gguf path as the model id. The
+# single-model server ignores the "model" field on requests, so this only
+# changes the name clients see.
+ALIAS="${ALIAS:-qwen3.8-27b}"
+
+# LM Studio's llama-server build ships no embedded Web UI, so browsing to /
+# returns a 404 JSON blob. Serve the upstream webui bundle (llama.cpp release
+# b10446, llama-b10446-ui.tar.gz) statically instead. Skipped if absent, since
+# the API works without it.
+WEBUI="${WEBUI:-$HOME/.local/share/llama-webui}"
+WEBUI_ARGS=()
+[[ -d "$WEBUI" ]] && WEBUI_ARGS=( --path "$WEBUI" )
+
+PORT="${PORT:-8082}"
+CTX="${CTX:-131072}"
+
+for p in "$BACKEND/llama-server" "$MODEL"; do
+  [[ -e "$p" ]] || { echo "qwen38-serve: not found: $p" >&2; exit 2; }
+done
+
+# REASONING=off|low|medium|xhigh. The model's own template defaults to xhigh,
+# which burns a lot of tokens before answering; default to off here, which is
+# also the setting the 26.4 t/s figure above was measured under.
+# Only 'off' maps to a server flag; the effort levels are template kwargs, and
+# the template raises on any value outside low/medium/xhigh. Clients can still
+# override per request with chat_template_kwargs.
+REASONING="${REASONING:-off}"
+case "$REASONING" in
+  off)
+    REASONING_ARGS=( --reasoning off ) ;;
+  low|medium|xhigh)
+    REASONING_ARGS=( --chat-template-kwargs "{\"reasoning_effort\":\"$REASONING\"}" ) ;;
+  *)
+    echo "qwen38-serve: REASONING must be off, low, medium or xhigh (got '$REASONING')" >&2
+    exit 2 ;;
+esac
+
+cd "$BACKEND"
+exec env LD_LIBRARY_PATH="$VENDOR:$BACKEND" ./llama-server \
+  --model "$MODEL" \
+  --alias "$ALIAS" \
+  --host 0.0.0.0 --port "$PORT" \
+  "${WEBUI_ARGS[@]}" \
+  --ctx-size "$CTX" \
+  --n-gpu-layers 999999 \
+  --parallel 1 \
+  --threads 12 \
+  --batch-size 512 --ubatch-size 512 \
+  --flash-attn on \
+  --cache-type-k f16 --cache-type-v f16 \
+  --kv-unified \
+  --no-mmap \
+  --jinja \
+  --spec-type draft-mtp \
+  --spec-draft-n-max 4 \
+  --spec-draft-p-min 0.2 \
+  "${REASONING_ARGS[@]}" \
+  "$@"

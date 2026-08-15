@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Serve the 8-bit Qwen3.8-27B (unsloth UD-Q8_K_XL) on port 8083, alongside the
+# Q4_K_M that qwen38-serve puts on 8082. Run both to have each quant on its own
+# endpoint at the same time.
+#
+# This is a thin wrapper: everything except the model, port and alias comes from
+# qwen38-serve, so the backend, Vulkan/MTP tuning and REASONING handling stay in
+# one place. Extra llama-server flags pass straight through, as do PORT, CTX and
+# REASONING.
+#
+# Memory: the Q8 is 31G on disk against a 104G GTT ceiling (VRAM is only 2G on
+# this box, so everything lands in GTT). Measured with both servers up at 128k
+# context each: 65G of 104G GTT, 72G of 121G RAM, ~48G still available. If you
+# raise CTX on either side, check `free -g` before assuming it still fits.
+#
+# The Q8 carries the same qwen35.nextn_predict_layers metadata as the Q4, so MTP
+# speculative decoding applies here too. Benchmarked 2026-08-15 with qwen38-bench
+# (same prompt set as the Q4 figures in qwen38-serve, n-max 4, p-min 0.2, GPU
+# otherwise idle):
+#
+#   prompt   Q8 t/s   Q4 t/s   accept Q8 / Q4
+#   prose     13.20    23.13      0.55 / 0.57
+#   code      17.05    29.53      0.78 / 0.80
+#   json      15.34    26.76      0.68 / 0.70
+#   MEAN      15.20    26.47
+#
+# So the Q8 runs at 57% of the Q4. That is bandwidth, not a speculation problem:
+# the file is 1.87x larger and decode here is memory-bound, which predicts 54%,
+# and the draft acceptance rates are within 0.02 of the Q4's on every family.
+# There is no tuning win hiding in the spec settings. Output was checked for the
+# repetition collapse a too-deep draft causes; at n-max 4 it is clean (uniq
+# 0.92-0.97).
+#
+# Serving one request per server at a time is what those numbers assume. Hitting
+# both at once puts them in contention for the one iGPU and each drops to about
+# 7 t/s -- slower in total than just queueing the work on one.
+#
+# NOTE: the first request after startup runs at a third of these speeds while
+# Vulkan JITs its shaders; ignore that one when benchmarking.
+#
+# /v1/models reports this quant's ftype as "Q4_K - Medium". That is the header
+# label unsloth stamped on the mixed UD-Q8_K_XL build, not a sign the wrong file
+# loaded -- the reported 31.4G size is the one to check.
+set -euo pipefail
+
+LMSTUDIO="${LMSTUDIO:-$HOME/.lmstudio}"
+
+exec env \
+  MODEL="${MODEL:-$LMSTUDIO/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q8_K_XL.gguf/Qwen3.8-27B-UD-Q8_K_XL.gguf}" \
+  ALIAS="${ALIAS:-qwen3.8-27b-8bit}" \
+  PORT="${PORT:-8083}" \
+  "$(dirname "$(readlink -f "$0")")/qwen38-serve" "$@"

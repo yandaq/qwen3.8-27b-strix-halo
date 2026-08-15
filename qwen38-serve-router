@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Serve both Qwen3.8-27B quants (Q4_K_M and UD-Q8_K_XL) from one endpoint.
+#
+# Same backend and tuning as qwen38-serve, but started in llama-server's router
+# mode: the parent process owns port 8082 and /v1/models, and spawns a child
+# llama-server per model on demand. Both quants therefore appear in the
+# /v1/models list from a single process; per-model flags live in
+# qwen38-models.ini.
+#
+# Differences from qwen38-serve that callers will notice:
+#   - Requests MUST carry a "model" field naming a preset (or one of its
+#     aliases). The router 400s on a missing or unknown name; the old
+#     single-model server ignored the field entirely.
+#   - Only MODELS_MAX quants stay resident (default 1, since Q4 is 16G and Q8 is
+#     31G on top of two 128k KV caches). Switching quants costs a cold load of
+#     roughly 10s for the Q4 and 18s for the Q8.
+set -euo pipefail
+
+# The BIOS performance setting doesn't survive a reboot, so force the CPU into
+# the performance profile here -- see qwen38-serve for why this goes through
+# powerprofilesctl rather than scaling_governor.
+if [[ "$(powerprofilesctl get)" != "performance" ]]; then
+  echo "qwen38-serve-router: switching CPU to the performance power profile (sudo)..." >&2
+  sudo powerprofilesctl set performance
+fi
+
+LMSTUDIO="${LMSTUDIO:-$HOME/.lmstudio}"
+BACKEND="${BACKEND:-$LMSTUDIO/extensions/backends/llama.cpp-linux-x86_64-vulkan-avx2-2.28.2}"
+VENDOR="${VENDOR:-$LMSTUDIO/extensions/backends/vendor/linux-llama-vulkan-vendor-v1}"
+PRESETS="${PRESETS:-$(dirname "$(readlink -f "$0")")/qwen38-models.ini}"
+
+# llama-server hands preset values to the child process verbatim -- it expands
+# neither ~ nor $HOME (verified) -- so the committed .ini keeps $LMSTUDIO/$HOME
+# placeholders and they get resolved into a copy here. Fixed filename rather
+# than mktemp, because exec discards the EXIT trap that would clean it up.
+PRESETS_RESOLVED="${TMPDIR:-/tmp}/qwen38-models.resolved.ini"
+sed -e "s|\$LMSTUDIO|$LMSTUDIO|g" -e "s|\$HOME|$HOME|g" -e "s|= *~/|= $HOME/|" \
+  "$PRESETS" > "$PRESETS_RESOLVED"
+
+# LM Studio's llama-server build ships no embedded Web UI; serve the upstream
+# bundle statically. In router mode the parent serves this, and its model
+# picker is populated from the preset list. Skipped if absent.
+WEBUI="${WEBUI:-$HOME/.local/share/llama-webui}"
+WEBUI_ARGS=()
+[[ -d "$WEBUI" ]] && WEBUI_ARGS=( --path "$WEBUI" )
+
+PORT="${PORT:-8082}"
+# Max quants resident at once. 2 fits in 121G only if you also drop ctx-size in
+# qwen38-models.ini; at 128k context each, keep this at 1.
+MODELS_MAX="${MODELS_MAX:-1}"
+
+[[ -e "$BACKEND/llama-server" ]] || {
+  echo "qwen38-serve-router: not found: $BACKEND/llama-server" >&2; exit 2; }
+
+cd "$BACKEND"
+exec env LD_LIBRARY_PATH="$VENDOR:$BACKEND" ./llama-server \
+  --models-preset "$PRESETS_RESOLVED" \
+  --models-max "$MODELS_MAX" \
+  --models-autoload \
+  --host 0.0.0.0 --port "$PORT" \
+  "${WEBUI_ARGS[@]}" \
+  "$@"

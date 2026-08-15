@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Throughput benchmark for the Qwen3.8-27B quants. Same harness as the original
+# nothink.sh that produced the 26.4 t/s figures in qwen38-serve, parameterised by
+# model so quants are measured identically: real chat template, thinking
+# disabled, natural stopping (no ignore_eos), prose/code/json prompt families,
+# 3 runs each, first-run warmup discarded (Vulkan shader JIT makes it ~3x slow).
+#
+# It starts its own server on port 48096 -- stop qwen38-serve and
+# qwen38-8bit-serve first, or they will contend for the one iGPU and every
+# number comes out low.
+#
+# The uniq column is the degeneration guard: a too-deep draft collapses output
+# into repetition while reporting a fake ~35 t/s, so runs below 0.5 are dropped
+# rather than averaged in. Always read that column before trusting a speedup.
+#
+# usage: qwen38-bench <model-path> <label> [n_max]
+#
+# Measured 2026-08-15, n-max 4, p-min 0.2, nothing else on the GPU:
+#
+#   quant              prose    code    json    MEAN   spec-accept
+#   Q4_K_M   (16.8G)   23.13   29.53   26.76   26.47   0.57/0.80/0.70
+#   UD-Q8_K_XL (31.4G) 13.20   17.05   15.34   15.20   0.55/0.78/0.68
+set -uo pipefail
+
+MODEL="${1:-}"; LABEL="${2:-}"; NMAX="${3:-4}"
+[[ -n "$MODEL" && -n "$LABEL" ]] || {
+  echo "usage: qwen38-bench <model-path> <label> [n_max]" >&2; exit 2; }
+
+# Same overridable path scheme as qwen38-serve: set LMSTUDIO (or BACKEND
+# directly) rather than editing this file.
+LMSTUDIO="${LMSTUDIO:-$HOME/.lmstudio}"
+BACKEND="${BACKEND:-$LMSTUDIO/extensions/backends/llama.cpp-linux-x86_64-vulkan-avx2-2.28.2}"
+VENDOR="${VENDOR:-$LMSTUDIO/extensions/backends/vendor/linux-llama-vulkan-vendor-v1}"
+PORT="${PORT:-48096}"
+LOG="${TMPDIR:-/tmp}/qwen38-bench.server.log"
+
+for p in "$BACKEND/llama-server" "$MODEL"; do
+  [[ -e "$p" ]] || { echo "qwen38-bench: not found: $p" >&2; exit 2; }
+done
+echo "[$LABEL] server log: $LOG"
+
+cd "$BACKEND"
+env LD_LIBRARY_PATH="$VENDOR:$BACKEND" ./llama-server \
+  --model "$MODEL" --host 127.0.0.1 --port "$PORT" --ctx-size 262144 \
+  --n-gpu-layers 999999 --parallel 1 --threads 12 \
+  --batch-size 512 --ubatch-size 512 --flash-attn on \
+  --cache-type-k f16 --cache-type-v f16 --kv-unified --no-mmap --jinja \
+  --spec-type draft-mtp --spec-draft-n-max "$NMAX" --spec-draft-p-min 0.2 \
+  >"$LOG" 2>&1 &
+SRV=$!
+trap 'kill $SRV 2>/dev/null' EXIT
+
+for i in $(seq 1 300); do
+  curl -s "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok"' && break
+  kill -0 $SRV 2>/dev/null || { echo "[$LABEL] SERVER DIED"; tail -15 "$LOG"; exit 1; }
+  sleep 2
+done
+GTT=$(awk '{printf "%d", $1/1024/1024}' /sys/class/drm/card1/device/mem_info_gtt_used)
+
+python3 - "$PORT" "$LABEL" "$NMAX" "$GTT" <<'PY'
+import json, sys, urllib.request, statistics
+port, label, nmax, gtt = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+BASE = f"http://127.0.0.1:{port}"
+
+def post(path, body, timeout=1800):
+    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+NOTHINK = {"enable_thinking": False}
+
+PROMPTS = {
+    "prose": "Explain how a modern CPU cache hierarchy works, covering L1, L2 "
+             "and L3 caches and coherence protocols.",
+    "code":  "Write a Python function that implements an LRU cache with a "
+             "doubly linked list and a dict. Include docstrings.",
+    "json":  "Output a JSON array of 12 objects describing common CPU "
+             "architectures, each with fields: name, vendor, year, isa, notes.",
+}
+
+def uniq(c):
+    w = [c[i:i+30] for i in range(max(1, len(c)-29))]
+    return len(set(w))/len(w) if w else 0.0
+
+def go(text, n=1024):
+    d = post("/v1/chat/completions",
+             {"messages": [{"role": "user", "content": text}],
+              "max_tokens": n, "temperature": 0.7, "top_p": 0.8, "top_k": 20,
+              "seed": 42, "chat_template_kwargs": NOTHINK})
+    t = d["timings"]
+    m = d["choices"][0]["message"]
+    reason = (m.get("reasoning_content") or "")
+    # Speculative acceptance, when this build reports it.
+    dn, da = t.get("draft_n"), t.get("draft_n_accepted")
+    acc = (da / dn) if (dn and da is not None) else None
+    return (t["predicted_per_second"], t["predicted_n"], t["prompt_ms"]/1000,
+            t["predicted_ms"]/1000, uniq(m.get("content") or ""), len(reason), acc)
+
+go(PROMPTS["prose"], 64)  # warmup, discarded (Vulkan shader JIT)
+
+print(f"\n=== {label} (n-max {nmax}, thinking OFF, natural stop, GTT {gtt}MB) ===")
+print(f"{'prompt':<7} {'decode t/s':>10} {'gen tok':>8} {'prefill s':>9} "
+      f"{'gen s':>7} {'eff t/s':>8} {'uniq':>6} {'reason_ch':>9} {'accept':>7}")
+allt = []
+for name, text in PROMPTS.items():
+    runs = [go(text) for _ in range(3)]
+    good = [r for r in runs if r[4] >= 0.5]
+    if not good:
+        print(f"{name:<7}  ALL-DEGENERATE"); continue
+    dec = statistics.mean(r[0] for r in good)
+    gn  = statistics.mean(r[1] for r in good)
+    pre = statistics.mean(r[2] for r in good)
+    gs  = statistics.mean(r[3] for r in good)
+    eff = gn / (pre + gs)
+    accs = [r[6] for r in good if r[6] is not None]
+    acol = f"{statistics.mean(accs):.2f}" if accs else "n/a"
+    print(f"{name:<7} {dec:>10.2f} {gn:>8.0f} {pre:>9.2f} {gs:>7.2f} "
+          f"{eff:>8.2f} {min(r[4] for r in good):>6.3f} "
+          f"{max(r[5] for r in good):>9} {acol:>7}", flush=True)
+    allt.append(dec)
+if allt:
+    print(f"{'MEAN':<7} {statistics.mean(allt):>10.2f}")
+PY
